@@ -1,0 +1,512 @@
+import cupy as cp
+import numpy as np
+import os
+
+import raw_kernels as rk
+
+from cupyx.profiler import benchmark
+from abc import ABC, abstractmethod
+from enum import Enum
+
+import seaborn as sns
+import matplotlib.pyplot as plt
+
+divCeil = lambda x, y: (x + y - 1) // y
+
+class SparseMatrixConfig: 
+    def __init__(self,
+                 sparsity, 
+                 stack_size,
+                 n_rows,
+                 n_cols, 
+                 row_offset=1610, 
+                 col_offset=2000):
+        
+        self.sparsity = sparsity
+        self.stack_size = stack_size
+        self.n_rows = n_rows
+        self.n_cols = n_cols
+        self.row_offset = row_offset
+        self.col_offset = col_offset
+        
+        self.density = 1 - self.sparsity
+        self.nnz_per_block = int(self.n_rows * self.n_cols * self.density)
+        self.stack_stride = self.n_rows * self.n_cols
+        
+    
+
+class CooMatrix:
+    def __init__(self, 
+                 matrix_cfg):
+        self.matrix_cfg = matrix_cfg
+        
+        self.rows: cp.ndarray = None
+        self.cols: cp.ndarray = None
+        self.values: cp.ndarray = None
+            
+    def make_uniform(self, 
+                         a=-1610, 
+                         b=1610, 
+                         sorted=False):
+        """
+        Initialize the COO arrays (rows, cols, values) with uniformly distributed random values in the range [a, b].
+        If sorted=True, the rows and cols arrays are sorted in row-major order.
+        Params:
+            a (float): Lower bound of the uniform distribution. Default: -1610
+            b (float): Upper bound of the uniform distribution. Default: 1610
+            sorted (bool): Whether to sort the rows and cols arrays in row-major order. Default: False
+        """
+        indices = cp.arange(self.matrix_cfg.n_rows * self.matrix_cfg.n_cols, dtype=np.int32)
+        sparse_indices = cp.random.choice(indices, size=self.matrix_cfg.nnz_per_block, replace=False)
+        if sorted: 
+            sparse_indices = cp.sort(sparse_indices)
+        self.rows = sparse_indices // self.matrix_cfg.n_cols
+        self.cols = sparse_indices % self.matrix_cfg.n_cols
+        rng = cp.random.default_rng(42)
+        real = rng.uniform(low=-a, high=b, size=self.matrix_cfg.nnz_per_block, dtype=np.float64)
+        imag = rng.uniform(low=-a, high=b, size=self.matrix_cfg.nnz_per_block, dtype=np.float64)
+        self.values = real + 1j * imag
+
+
+class Kernel(Enum):
+    sol = "speed_of_light"
+    alex = "alex"
+    alex_fused = "alex_fused"
+    min_gmem_loads = "min_gmem_loads"
+    min_gmem_loads_fused = "min_gmem_loads_fused"
+    
+
+
+class KernelWrapper(ABC):
+    def __init__(self, matrix_config = None):
+        self.matrix_config = matrix_config
+        self.kernel: cp.rawkernel = None
+        self.threads_per_block: tuple = None
+        self.n_blocks: tuple = None
+     
+    @abstractmethod
+    def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        pass
+    
+    def make_args(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        cfg = self.matrix_config
+        return (
+            dense_matrix.reshape(-1),
+            coo_matrix.rows,
+            coo_matrix.cols,
+            coo_matrix.values.reshape(-1),
+            np.int32(cfg.stack_size),
+            np.int32(cfg.stack_stride),
+            np.int32(cfg.nnz_per_block),
+            np.int32(cfg.n_rows),
+            np.int32(cfg.n_cols),
+            np.int32(0),
+            np.int32(cfg.row_offset),
+            np.int32(cfg.col_offset),
+        )
+
+
+class AlexKernelWrapper(KernelWrapper):
+    def __init__(self, matrix_config: SparseMatrixConfig):
+        self.matrix_config = matrix_config
+        self.kernel = rk._alex_kernel
+        self.threads_per_block = (1024, 1, 1)
+        self.n_blocks = (divCeil(self.matrix_config.stack_size * self.matrix_config.nnz_per_block, self.threads_per_block[0]), 1, 1)
+    
+    def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        dense_matrix.fill(0)
+        self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix)) 
+
+
+class AlexFusedKernelWrapper(AlexKernelWrapper):
+    def __init__(self, matrix_config: SparseMatrixConfig):
+        super.__init__(matrix_config)
+        self.kernel = rk._alex_fused_kernel
+        
+    def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        self.kenrel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
+
+        
+class MinGmemLoadsKernelWrapper(KernelWrapper):
+    def __init__(self, matrix_config: SparseMatrixConfig):
+        self.matrix_config = matrix_config
+        self.kernel = rk._min_gmem_loads
+        self.threads_per_block = (128, 1, 1)
+        self.n_blocks = (divCeil(self.matrix_config.nnz_per_block, self.threads_per_block[0]), 1, 1)
+
+    def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        dense_matrix.fill(0)
+        self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
+        
+
+class MinGmemLoadsFusedKernelWrapper(KernelWrapper):
+    def __init__(self, matrix_config: SparseMatrixConfig):
+        self.matrix_config = matrix_config
+        self.kernel = rk._min_gmem_loads_fused_kernel
+        self.threads_per_block = (128, 1, 1)
+        self.n_blocks = (divCeil(self.matrix_config.nnz_per_block, self.threads_per_block[0]), 1, 1)
+        
+    def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
+        self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
+
+      
+
+class Result:
+    def __init__(self, cpu_times_ms: np.ndarray, gpu_times_ms: np.ndarray):
+        self.cpu_times_ms = cpu_times_ms
+        self.gpu_times_ms = gpu_times_ms
+    
+    def reduce_cpu(self, reduce: str) -> float:
+        return self._reduce(reduce, self.cpu_times_ms)
+            
+    def reduce_gpu(self, reduce: str) -> float: 
+        return self._reduce(reduce, self.gpu_times_ms) 
+        
+    def _reduce(self, reduce: str, a: np.ndarray) -> float:
+        if reduce is "mean":
+            return np.mean(a)
+        elif reduce is "median":
+            return np.median(a)
+        elif reduce is "min":
+            return np.min(a)
+        elif reduce is "max":
+            return np.max(a)
+        else: 
+            raise ValueError("Parameter 'reduce' must be one of 'mean', 'median', 'min', 'max'.")
+
+       
+
+class Benchmark:
+    """
+    Class to generate multiple SparseMatrixConfig instances based on provided parameter lists.
+    Class Benchmark represents a benchmark object for the COO densification problem. It benchmarks a specific COO densification function for different inputs. 
+    The inputs, functions and corresponding results are stored in its attributes. 
+   
+    Attributes:
+        - row_offset (int): Row-coordinate offset from local block to global matrix. Default: 1610
+        - col_offset (int): Column-coordinate offset from local block to global matrix. Default: 2000
+        - n_warmup (int): Number of warmup runs before timing. Default: 2
+        - n_repeat (int): Number of timed runs. Default: 10
+        - matrix_cfgs (np.ndarray): Array of SparseMatrixConfig instances. Each element corresponds to an input matrix (sparsity_i, stack_size_i, n_rows_i, n_cols_i).
+        - results (np.ndarray): Array of TestResult instances. Each element corresponds to the benchmark result of the corresponding input. results.shape == matrix_cfgs.shape
+        - function (callable): Function to benchmark. 
+        
+    Methods:
+        - generate_configs_linear
+        - generate_configs_cartesian
+        - run_single
+        - run_all
+    """
+    def __init__(self, 
+                 n_warmup: int = 2, 
+                 n_repeat: int = 10,
+                 device_id = 3):
+        """
+        Create uninitialized instance of class Benchmark. 
+        Parameters:
+            n_warmup (int): Number of warmup runs before timing. Default: 2
+            n_repeat (int): Number of timed runs. Default: 10
+            device_id (int): ID of the GPU device to use. Default: 3
+        """
+        cp.cuda.Device(device_id).use()
+        
+        # TODO: Add more kernels to test here
+        self.kernels = { Kernel.sol : self.estimate_speed_of_light_ms,
+                         Kernel.alex : AlexKernelWrapper,
+                         Kernel.alex_fused : AlexFusedKernelWrapper,
+                         Kernel.min_gmem_loads : MinGmemLoadsKernelWrapper, 
+                         Kernel.min_gmem_loads_fused : MinGmemLoadsFusedKernelWrapper }
+        
+        self.n_warmup = n_warmup
+        self.n_repeat = n_repeat
+        self.device_id = device_id
+        self.matrix_cfgs: np.ndarray = None
+        self.results = {} # dict of np.ndarrays of Result objects
+        self.cartesian: bool = False
+        
+        self.sparsities: np.ndarray = None
+        self.stack_sizes: np.ndarray = None
+        self.n_rows: np.ndarray = None
+        self.n_cols: np.ndarray = None
+        
+    
+    def generate_matrix_configs_linear(self, 
+                                sparsities: np.ndarray, 
+                                stack_sizes: np.ndarray, 
+                                n_rows: np.ndarray, 
+                                n_cols: np.ndarray):
+        """
+        Generate benchmark configurations according to self.matrix_cfgs[i] = SparseMatrixConfig(sparsities[i], stack_sizes[i], n_rows[i], n_cols[i])
+        Parameters:
+            sparsities (np.ndarray): 1D array of sparsity values to benchmark.
+            stack_sizes (np.ndarray): 1D array of stack sizes to benchmark.
+            n_rows (np.ndarray): 1D array of number of rows to benchmark.
+            n_cols (np.ndarray): 1D array of number of columns to benchmark.
+        """
+        if sparsities.ndim != 1 or stack_sizes.ndim != 1 or n_rows.ndim != 1 or n_cols.ndim != 1:
+            raise ValueError("All input arrays must be one dimensional.")
+        
+        input_arrays = [sparsities, stack_sizes, n_rows, n_cols]
+        max_size = max(map(len, input_arrays))
+        if any([arr.size is not max_size for arr in input_arrays]):
+            raise ValueError(f"All input arrays must either have same length equal to {max_size}")
+        
+        # Create SparseMatrixConfig objects according to linear indexing
+        self.matrix_cfgs = np.array([SparseMatrixConfig(sp, ss, nr, nc) for sp, ss, nr, nc in zip(*input_arrays)]) 
+        assert self.matrix_cfgs.shape == (max_size,), "Shape mismatch in generated matrix configurations."
+        assert self.matrix_cfgs.dtype == np.object, "Output type should be object"
+        
+        self.results = { name : np.empty(shape=(max_size,) , dtype=object) for name in self.kernels.keys() }
+        
+        self.sparsities, self.stack_sizes, self.n_rows, self.n_cols = input_arrays
+        
+        
+    def generate_matrix_configs_cartesian(self, 
+                                          sparsities: np.ndarray, 
+                                          stack_sizes: np.ndarray, 
+                                          n_rows: np.ndarray, 
+                                          n_cols: np.ndarray):
+        """
+        Generate benchmark configurations according to the cartesian product between all input parameter lists.
+        Parameters:
+            sparsities (np.ndarray): 1D array of sparsity values to benchmark.
+            stack_sizes (np.ndarray): 1D array of stack sizes to benchmark.
+            n_rows (np.ndarray): 1D array of number of rows to benchmark.
+            n_cols (np.ndarray): 1D array of number of columns to benchmark.
+        """ 
+        if sparsities.ndim != 1 or stack_sizes.ndim != 1 or n_rows.ndim != 1 or n_cols.ndim != 1:
+            raise ValueError("All input arrays must be one dimensional.")
+        if len(n_rows) != len(n_cols):
+            raise ValueError("Arrays 'n_rows' and 'n_cols' must be arrays of equal size.")
+        
+        # Create SparseMatrixConfig objects according to cartesian product between 'sparsities', 'stack_sizes', 'row_col_pairs'  
+        cfg_shape = (len(sparsities), len(stack_sizes), len(n_rows))
+        row_col_pairs = np.vstack((n_rows, n_cols)).T
+        self.matrix_cfgs = np.array( [ [ [SparseMatrixConfig(sp, ss, nr, nc) for (nr, nc) in row_col_pairs] for ss in stack_sizes] for sp in sparsities])
+        assert self.matrix_cfgs.shape == cfg_shape, "Shape mismatch in generated matrix configurations."
+        assert self.matrix_cfgs.dtype == np.object, "Output type should be object"
+        
+        self.results = { name : np.empty(shape=cfg_shape, dtype=object) for name in self.kernels.keys() } 
+        
+        self.sparsities = sparsities
+        self.stack_sizes = stack_sizes
+        self.n_rows = n_rows
+        self.n_cols = n_cols
+        
+        self.cartesian = True
+    
+    def verify_correctness(self, golden: Kernel=Kernel.alex, idx: tuple = None): 
+        """
+        Compares the dense output matrices to verify correctness of all kernel imlementations. If at least one kernel implementation is wrong, the program exits.
+        
+        Params: 
+            idx (tuple): Index of matrix configuration for which to test. If none is specified, an index is chosen at random.
+        Returns: 
+            
+        """
+        if idx is None: 
+            i = np.random.randint(arr.size)
+            idx = np.unravel_index(i, self.matrix_cfgs.shape)
+            
+        cfg = self.matrix_cfgs[idx]
+        coo_matrix = CooMatrix(cfg).make_uniform(sorted=False)
+        dense_matrices = {}
+        
+        # Compute output for all kernels
+        for name, wrapper in self.kernels:
+            if name is Kernel.sol:
+                continue
+            
+            dense_matrix = cp.empty(shape=(cfg.stack_size, cfg.n_rows, cfg.n_cols), dtype=cp.complex128)
+            kernel_wrapper = wrapper(cfg)
+            kernel_wrapper.run(coo_matrix, dense_matrix)
+            dense_matrices[name] = dense_matrix
+        
+        # Compare output matrices
+        golden = dense_matrices[golden]
+        are_outputs_equal = { name : cp.all(golden == dense).item() for name, dense in dense_matrices.items()}
+        for name, is_equal in are_outputs_equal.items():
+            if not is_equal:
+                print(f"Error: Output for kernel {name} is not equal to kernel {golden}")
+                
+        # Exit if any mismatch
+        if not all(are_outputs_equal.values()):
+            exit(1)
+        
+    
+    def run_single(self, idx: tuple):
+        """
+        Run all kernels + speed-of-light estimation for a single matrix configuration specified by idx.
+        
+        Params: 
+            idx (tuple): Index to select matrix configuration within self.matrix_cfg
+        Side effects:
+            Stores instances of class Result() in self.results[all_kernels][idx]
+        """
+        if self.is_gpu_gmem_large_enough(idx): 
+            cfg = self.matrix_cfgs[idx]
+            coo_matrix = CooMatrix(cfg).make_uniform(sorted=False)
+            
+            for name, wrapper in enumerate(self.kernels):
+                if name is Kernel.sol: 
+                    t_sol = self.estimate_speed_of_light_ms(idx)
+                    cpu_times_ms = np.full(shape=(self.n_repeat,), fill_value=t_sol, dtype=np.float64)
+                    gpu_times_ms = np.full(shape=(self.n_repeat,), fill_value=t_sol, dtype=np.float64)
+                    self.results[name][idx] = Result(cpu_times_ms, gpu_times_ms)
+                else:
+                    kernel_wrapper = wrapper(cfg)
+                    dense_matrix = cp.empty(shape=(cfg.stack_size, cfg.n_rows, cfg.n_cols), dtype=cp.complex128)
+                    raw_results_s = benchmark(kernel_wrapper.run, coo_matrix, dense_matrix)
+                    self.results[name][idx] = Result(raw_results_s.cpu_times * 1000, raw_results_s.gpu_times * 1000)
+                    
+            del coo_matrix
+        else: 
+            cpu_times_ms = np.full(shape=(self.n_repeat,), fill_value=np.nan, dtype=np.float64)
+            gpu_times_ms = np.full(shape=(self.n_repeat,), fill_value=np.nan, dtype=np.float64)
+            for name in self.kernels.keys():  
+                self.results[name][idx] = Result(cpu_times_ms, gpu_times_ms)
+        
+    
+    def run_all(self):
+        for idx, _ in np.ndenumerate(self.matrix_cfgs):
+            self.run_single(idx)
+            
+            
+    def is_gpu_gmem_large_enough(self, idx: tuple) -> bool:
+        """
+        Check if the GPU global memory is theoretically large enough to hold all required arrays.
+        Returns True if the GPU global memory is large enough, False otherwise.
+        """
+        cfg = self.matrix_cfgs[idx]
+        
+        size_rows = cfg.nnz_per_block * np.dtype(np.int32).itemsize
+        size_cols = cfg.nnz_per_block * np.dtype(np.int32).itemsize
+        size_values = cfg.stack_size * cfg.nnz_per_block * np.dtype(np.complex128).itemsize
+        size_dense = cfg.stack_size * cfg.n_rows * cfg.n_cols * np.dtype(np.complex128).itemsize
+        
+        total_required_memory = size_rows + size_cols + size_values + size_dense
+        
+        free_mem, total_mem = cp.cuda.runtime.memGetInfo()
+        
+        return free_mem >= total_required_memory
+    
+    
+    def estimate_speed_of_light_ms(self, idx: tuple) -> float:
+        """
+        Estimate the theoretical lower bound on execution time (speed of light) in miliseconds as:
+            t_sol = t_mem_base_latency + t_mem_transfer 
+        This execution time model is heavily simplified and holds best for large input sizes. 
+            
+        Parameters:
+            idx (tuple): Index of the configuration in matrix_cfgs.
+            unit (str): Unit of the returned value. Possible values are "ms", "us" and "ns". Default is "us".
+        Returns:
+            float: Estimated speed of light in the specified unit.
+        """
+        cfg = self.matrix_cfgs[idx]
+
+        dev_prop = cp.cuda.Device().attributes
+        mem_clock_rate_khz = dev_prop['memoryClockRate'] * 2  # DDR
+        mem_bus_width_bytes = dev_prop['memoryBusWidth'] // 8 
+        core_clock_rate_khz = dev_prop['clockRate']
+        
+        mem_base_latency_cycles = 500
+        
+        n_bytes_load = 2 * cfg.nnz_per_block * np.dtype(np.int32).itemsize + cfg.stack_size * cfg.nnz_per_block * np.dtype(np.complex128).itemsize
+        n_bytes_store = cfg.stack_size * cfg.n_rows * cfg.n_cols * np.dtype(np.complex128).itemsize
+        
+        t_mem_base_latency_ms = mem_base_latency_cycles / core_clock_rate_khz
+        t_mem_transfer_ms = (n_bytes_load + n_bytes_store) / (mem_bus_width_bytes * mem_clock_rate_khz)
+        speed_of_light_ms = t_mem_base_latency_ms + t_mem_transfer_ms
+        
+        return speed_of_light_ms
+    
+    def plot_all(self, save=True):
+        
+        raise NotImplementedError("Benchmark.plot_all() is not yet implemented.")
+        
+    def plot_heatmap(self, 
+                     kernel: Kernel,
+                     baseline: Kernel,
+                     plot_cpu_time: bool, 
+                     plot_gpu_time: bool,
+                     reduce="mean", 
+                     out_dir: str=None):
+        
+        if self.cartesian == False:
+            raise ValueError("Benchmark.plot_heatmap() can only be invoked for bechmarks created via Benchmark.create_configs_cartesian.")
+        
+        if not plot_cpu_time and not plot_gpu_time:
+            print("Nothing to plot.")
+            return
+        
+        
+        # Reduce results; compute speedup; plot heatmaps
+        if plot_cpu_time:
+            kernel_cpu = np.vectorize(lambda result: result.reduce_cpu(reduce))(self.results[kernel])
+            baseline_cpu = np.vectorize(lambda result: result.reduce_cpu(reduce))(self.results[baseline])
+            speedup_cpu = kernel_cpu / baseline_cpu
+            
+            out_name = f"speedup_cpu_{kernel.name}_over_{baseline.name}_reduce_{reduce}.png"
+            self._plot_heatmap(speedup_cpu, out_dir, out_name)
+            
+        if plot_gpu_time: 
+            kernel_gpu = np.vectorize(lambda result: result.reduce_gpu(reduce))(self.results[kernel])
+            baseline_gpu = np.vectorize(lambda result: result.reduce_gpu(reduce))(self.results[baseline])
+            speedup_gpu = kernel_gpu / baseline_gpu
+            
+            out_name = f"speedup_gpu_{kernel.name}_over_{baseline.name}_reduce_{reduce}.png"
+            self._plot_heatmap(speedup_gpu, out_dir, out_name)
+        
+        
+    def _plot_heatmap(self, 
+                      speedup: np.ndarray, 
+                      out_dir: str, 
+                      out_name: str):
+        
+        speedups = np.ma.masked_invalid(speedup)
+        vmin = speedups.min()
+        vmax = speedups.max()
+        
+        plt_n_cols = 2
+        plt_n_rows = divCeil(len(self.sparsities), plt_n_cols)
+        fig_width = 4 * plt_n_cols
+        fig_height = 4 * plt_n_rows
+        fig, axes = plt.subplots(plt_n_rows, plt_n_cols, figsize=(fig_width, fig_height), squeeze=False)
+        axes = axes[0]
+        
+        for sparsity, (ax, speedup) in enumerate(zip(axes, [speedups[i, ...] for i in range(len(self.sparsities))])):
+            sns.heatmap(
+                speedup,
+                ax=ax,
+                cmap="viridis",
+                vmin=vmin,
+                vmax=vmax,
+                cbar=False,
+                annot=True,            # show numbers in cells
+                fmt=".2f",             # two decimal places
+                annot_kws={"fontsize": 8}
+            )
+            ax.set_title(f"sparsity={self.sparsities[sparsity]:.2f}")
+            ax.set_xlabel("stack_size")
+            ax.set_ylabel("(n_rows, n_cols)")
+            ax.set_xticks(np.arange(len(self.stack_sizes)) + 0.5)
+            ax.set_xticklabels(self.stack_sizes)
+            ax.set_yticks(np.arange(len(self.n_rows)) + 0.5)
+            ax.set_yticklabels(list(zip(self.n_rows, self.n_cols)))
+        
+        # Add single shared colorbar
+        norm = plt.Normalize(vmin=vmin, vmax=vmax)
+        sm = plt.cm.ScalarMappable(cmap="viridis", norm=norm)
+        sm.set_array([])
+        fig.colorbar(sm, ax=axes, fraction=0.025)
+
+        plt.tight_layout()
+        plt.show()
+        
+        # Save output
+        if out_dir is not None:
+            os.makedirs(out_dir, exist_ok=True)
+            fig.savefig(f"{out_dir}/{out_name}", dpi=300)    
+    
+
