@@ -1,37 +1,33 @@
 import cupy as cp
+import numpy as np
 
-from benchmark import TestConfig
-from data import make_data, make_rows_cols
-from kernels import create_kernels, make_args
-from benchmarking import check_equal, run_bench
+from benchmark import *
 
 
 def main():
-    cfg = TestConfig()
-
-    cp.cuda.Device(cfg.device_id).use()
-    print("Using GPU:", cfg.device_id)
-
-    data = make_data(cfg)
-    rows, cols = make_rows_cols(cfg)
-
-    alex_kernel, min_gmem_load_kernel = create_kernels(cfg)
-
-    shape = (cfg.stack_size, cfg.n_rows, cfg.n_cols)
-    args = make_args(cp.zeros(shape), rows, cols, data, cfg)
-
+    device_id = 0
+    cp.cuda.Device(device_id).use()
+    print("Using GPU:", device_id)
+    
+    n_warmup = 2
+    n_repeat = 10
+    benchmark = Benchmark(n_warmup, n_repeat, device_id)
+    
+    sparsities = np.array([0.5, 0.9])
+    stack_sizes = np.array([1, 2, 63])
+    n_rows = np.array([16, 32, 501])
+    n_cols = np.array([16, 32, 502])
+    benchmark.generate_matrix_configs_cartesian(sparsities, stack_sizes, n_rows, n_cols)
+    
     print("\nChecking correctness...")
-    if check_equal(alex_kernel, min_gmem_load_kernel, shape, args):
-        print("CORRECT: Outputs are equal.")
-    else:
-        print("ERROR: Outputs differ!")
-        exit(1)
+    test_idx = (1, 2, 2, 2)
+    benchmark.verify_correctness_all_kernels(idx=test_idx)
 
-    print("\nBenchmark: Alex kernel")
-    print(run_bench(alex_kernel, shape, args))
-
-    print("\nBenchmark: Min loads kernel")
-    print(run_bench(min_gmem_load_kernel, shape, args))
+    print("\nRunning all benchmarks...")
+    benchmark.run_all()
+    
+    print("\nPlotting all results")
+    benchmark.plot_all()
 
     print("\nDone.")
 

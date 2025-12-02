@@ -200,13 +200,13 @@ class Benchmark:
     def __init__(self, 
                  n_warmup: int = 2, 
                  n_repeat: int = 10,
-                 device_id = 3):
+                 device_id = 0):
         """
         Create uninitialized instance of class Benchmark. 
         Parameters:
             n_warmup (int): Number of warmup runs before timing. Default: 2
             n_repeat (int): Number of timed runs. Default: 10
-            device_id (int): ID of the GPU device to use. Default: 3
+            device_id (int): ID of the GPU device to use. Default: 0
         """
         cp.cuda.Device(device_id).use()
         
@@ -295,7 +295,7 @@ class Benchmark:
         
         self.cartesian = True
     
-    def verify_correctness(self, golden: Kernel=Kernel.alex, idx: tuple = None): 
+    def verify_correctness_all_kernels(self, golden: Kernel=Kernel.alex, idx: tuple = None): 
         """
         Compares the dense output matrices to verify correctness of all kernel imlementations. If at least one kernel implementation is wrong, the program exits.
         
@@ -422,7 +422,6 @@ class Benchmark:
         return speed_of_light_ms
     
     def plot_all(self, save=True):
-        
         raise NotImplementedError("Benchmark.plot_all() is not yet implemented.")
         
     def plot_heatmap(self, 
