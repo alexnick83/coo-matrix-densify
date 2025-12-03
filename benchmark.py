@@ -1,17 +1,20 @@
-import cupy as cp
-import numpy as np
 import os
-
-import raw_kernels as rk
-
-from cupyx.profiler import benchmark
+from datetime import datetime
 from abc import ABC, abstractmethod
 from enum import Enum
 
-import seaborn as sns
+import numpy as np
+import cupy as cp
+from cupyx.profiler import benchmark
+
 import matplotlib.pyplot as plt
+import seaborn as sns
+
+import raw_kernels as rk
+
 
 divCeil = lambda x, y: (x + y - 1) // y
+
 
 class SparseMatrixConfig: 
     def __init__(self,
@@ -36,18 +39,16 @@ class SparseMatrixConfig:
     
 
 class CooMatrix:
-    def __init__(self, 
-                 matrix_cfg):
+    def __init__(self, matrix_cfg: SparseMatrixConfig):
         self.matrix_cfg = matrix_cfg
-        
         self.rows: cp.ndarray = None
         self.cols: cp.ndarray = None
         self.values: cp.ndarray = None
             
     def make_uniform(self, 
-                         a=-1610, 
-                         b=1610, 
-                         sorted=False):
+                     a=-1610, 
+                     b=1610, 
+                     sorted=False):
         """
         Initialize the COO arrays (rows, cols, values) with uniformly distributed random values in the range [a, b].
         If sorted=True, the rows and cols arrays are sorted in row-major order.
@@ -62,6 +63,8 @@ class CooMatrix:
             sparse_indices = cp.sort(sparse_indices)
         self.rows = sparse_indices // self.matrix_cfg.n_cols
         self.cols = sparse_indices % self.matrix_cfg.n_cols
+        print(self.rows.shape, self.cols.shape)
+        
         rng = cp.random.default_rng(42)
         real = rng.uniform(low=-a, high=b, size=self.matrix_cfg.nnz_per_block, dtype=np.float64)
         imag = rng.uniform(low=-a, high=b, size=self.matrix_cfg.nnz_per_block, dtype=np.float64)
@@ -120,17 +123,17 @@ class AlexKernelWrapper(KernelWrapper):
 
 class AlexFusedKernelWrapper(AlexKernelWrapper):
     def __init__(self, matrix_config: SparseMatrixConfig):
-        super.__init__(matrix_config)
+        super().__init__(matrix_config)
         self.kernel = rk._alex_fused_kernel
         
     def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
-        self.kenrel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
+        self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
 
         
 class MinGmemLoadsKernelWrapper(KernelWrapper):
     def __init__(self, matrix_config: SparseMatrixConfig):
         self.matrix_config = matrix_config
-        self.kernel = rk._min_gmem_loads
+        self.kernel = rk._min_gmem_loads_kernel
         self.threads_per_block = (128, 1, 1)
         self.n_blocks = (divCeil(self.matrix_config.nnz_per_block, self.threads_per_block[0]), 1, 1)
 
@@ -139,12 +142,10 @@ class MinGmemLoadsKernelWrapper(KernelWrapper):
         self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
         
 
-class MinGmemLoadsFusedKernelWrapper(KernelWrapper):
+class MinGmemLoadsFusedKernelWrapper(MinGmemLoadsKernelWrapper):
     def __init__(self, matrix_config: SparseMatrixConfig):
-        self.matrix_config = matrix_config
+        super().__init__(matrix_config)
         self.kernel = rk._min_gmem_loads_fused_kernel
-        self.threads_per_block = (128, 1, 1)
-        self.n_blocks = (divCeil(self.matrix_config.nnz_per_block, self.threads_per_block[0]), 1, 1)
         
     def run(self, coo_matrix: CooMatrix, dense_matrix: cp.ndarray):
         self.kernel(self.n_blocks, self.threads_per_block, self.make_args(coo_matrix, dense_matrix))
@@ -163,13 +164,13 @@ class Result:
         return self._reduce(reduce, self.gpu_times_ms) 
         
     def _reduce(self, reduce: str, a: np.ndarray) -> float:
-        if reduce is "mean":
+        if reduce == "mean":
             return np.mean(a)
-        elif reduce is "median":
+        elif reduce == "median":
             return np.median(a)
-        elif reduce is "min":
+        elif reduce == "min":
             return np.min(a)
-        elif reduce is "max":
+        elif reduce == "max":
             return np.max(a)
         else: 
             raise ValueError("Parameter 'reduce' must be one of 'mean', 'median', 'min', 'max'.")
@@ -213,9 +214,9 @@ class Benchmark:
         # TODO: Add more kernels to test here
         self.kernels = { Kernel.sol : self.estimate_speed_of_light_ms,
                          Kernel.alex : AlexKernelWrapper,
-                         Kernel.alex_fused : AlexFusedKernelWrapper,
-                         Kernel.min_gmem_loads : MinGmemLoadsKernelWrapper, 
-                         Kernel.min_gmem_loads_fused : MinGmemLoadsFusedKernelWrapper }
+                         Kernel.min_gmem_loads : MinGmemLoadsKernelWrapper,
+                         Kernel.min_gmem_loads_fused : MinGmemLoadsFusedKernelWrapper, 
+                         Kernel.alex_fused : AlexFusedKernelWrapper }
         
         self.n_warmup = n_warmup
         self.n_repeat = n_repeat
@@ -284,7 +285,7 @@ class Benchmark:
         row_col_pairs = np.vstack((n_rows, n_cols)).T
         self.matrix_cfgs = np.array( [ [ [SparseMatrixConfig(sp, ss, nr, nc) for (nr, nc) in row_col_pairs] for ss in stack_sizes] for sp in sparsities])
         assert self.matrix_cfgs.shape == cfg_shape, "Shape mismatch in generated matrix configurations."
-        assert self.matrix_cfgs.dtype == np.object, "Output type should be object"
+        assert self.matrix_cfgs.dtype == np.object_, f"Output type should be object"
         
         self.results = { name : np.empty(shape=cfg_shape, dtype=object) for name in self.kernels.keys() } 
         
@@ -309,11 +310,12 @@ class Benchmark:
             idx = np.unravel_index(i, self.matrix_cfgs.shape)
             
         cfg = self.matrix_cfgs[idx]
-        coo_matrix = CooMatrix(cfg).make_uniform(sorted=False)
+        coo_matrix = CooMatrix(cfg)
+        coo_matrix.make_uniform(sorted=False)
         dense_matrices = {}
         
         # Compute output for all kernels
-        for name, wrapper in self.kernels:
+        for name, wrapper in self.kernels.items():
             if name is Kernel.sol:
                 continue
             
@@ -334,7 +336,7 @@ class Benchmark:
             exit(1)
         
     
-    def run_single(self, idx: tuple):
+    def run_single(self, idx: tuple, verbose=False):
         """
         Run all kernels + speed-of-light estimation for a single matrix configuration specified by idx.
         
@@ -348,6 +350,8 @@ class Benchmark:
             coo_matrix = CooMatrix(cfg).make_uniform(sorted=False)
             
             for name, wrapper in enumerate(self.kernels):
+                if verbose: 
+                    print(f"kernel={name} running...", flush=True)
                 if name is Kernel.sol: 
                     t_sol = self.estimate_speed_of_light_ms(idx)
                     cpu_times_ms = np.full(shape=(self.n_repeat,), fill_value=t_sol, dtype=np.float64)
@@ -367,9 +371,12 @@ class Benchmark:
                 self.results[name][idx] = Result(cpu_times_ms, gpu_times_ms)
         
     
-    def run_all(self):
-        for idx, _ in np.ndenumerate(self.matrix_cfgs):
-            self.run_single(idx)
+    def run_all(self, verbose=False):
+        for idx, cfg in np.ndenumerate(self.matrix_cfgs):
+            if (verbose): 
+                print(f"Running Benchmark {sum(idx)}/{sum(self.matrix_cfgs.shape)}:", flush=True)
+                print(f"\tidx={idx}\tsparsity={cfg.sparsity}\tstack_size={cfg.stack_size}\tn_rows={cfg.n_rows}\tn_cols={cfg.n_cols}", flush=True)
+            self.run_single(idx, verbose=verbose)
             
             
     def is_gpu_gmem_large_enough(self, idx: tuple) -> bool:
@@ -421,8 +428,36 @@ class Benchmark:
         
         return speed_of_light_ms
     
-    def plot_all(self, save=True):
-        raise NotImplementedError("Benchmark.plot_all() is not yet implemented.")
+    def plot_heatmap_all(self, reduce="mean", save=True):
+        out_dir = None
+        if save is True:
+            time_stamp = datetime.now().strftime("date-%d-%m-%Y-time-%H-%M")
+            out_dir = f"results_{time_stamp}"
+        
+        # Plot all gpu times vs. speed-of-light
+        for kernel_name in self.results.keys():
+            if kernel_name is Kernel.sol:
+                continue
+            else:
+                self.plot_heatmap(kernel=kernel_name, 
+                                  baseline=Kernel.sol, 
+                                  plot_cpu_time=False, 
+                                  plot_gpu_time=True,
+                                  reduce=reduce,
+                                  out_dir=out_dir)
+                
+        # Plot all cpu times (except speed-of-light) vs. alex_baseline
+        for kernel_name in self.results.keys():
+            if kernel_name is Kernel.alex or kernel_name is Kernel.sol:
+                continue
+            else:
+                self.plot_heatmap(kernel=kernel_name, 
+                                  baseline=Kernel.alex,
+                                  plot_cpu_time=True,
+                                  plot_gpu_time=False, 
+                                  reduce=reduce,
+                                  out_dir=out_dir)
+    
         
     def plot_heatmap(self, 
                      kernel: Kernel,
@@ -438,7 +473,6 @@ class Benchmark:
         if not plot_cpu_time and not plot_gpu_time:
             print("Nothing to plot.")
             return
-        
         
         # Reduce results; compute speedup; plot heatmaps
         if plot_cpu_time:

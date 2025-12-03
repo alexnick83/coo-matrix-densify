@@ -7,7 +7,10 @@ from benchmark import *
 def main():
     device_id = 0
     cp.cuda.Device(device_id).use()
-    print("Using GPU:", device_id)
+    print("\nUsing GPU:", device_id)
+    print("CuPy version", cp.__version__)
+    print("CuPy local runtime version:", cp.cuda.get_local_runtime_version())
+    print("CuPy runtime version:", cp.cuda.runtime.runtimeGetVersion())
     
     n_warmup = 2
     n_repeat = 10
@@ -19,17 +22,17 @@ def main():
     n_cols = np.array([16, 32, 502])
     benchmark.generate_matrix_configs_cartesian(sparsities, stack_sizes, n_rows, n_cols)
     
-    print("\nChecking correctness...")
-    test_idx = (1, 2, 2, 2)
+    print("Checking correctness...")
+    test_idx = (0, 0, 0)
     benchmark.verify_correctness_all_kernels(idx=test_idx)
 
-    print("\nRunning all benchmarks...")
-    benchmark.run_all()
+    print("Running all benchmarks...")
+    benchmark.run_all(verbose=True)
     
-    print("\nPlotting all results")
-    benchmark.plot_all()
+    print("Plotting all results")
+    benchmark.plot_heatmap_all()
 
-    print("\nDone.")
+    print("Done.")
 
 
 if __name__ == "__main__":
