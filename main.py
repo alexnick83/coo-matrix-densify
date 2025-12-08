@@ -16,10 +16,10 @@ def main():
     n_repeat = 10
     benchmark = Benchmark(n_warmup, n_repeat, device_id)
     
-    sparsities = np.array([0.5, 0.9])
-    stack_sizes = np.array([1, 2, 63])
-    n_rows = np.array([16, 32, 501])
-    n_cols = np.array([16, 32, 502])
+    sparsities = np.array([0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99])
+    stack_sizes = np.array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048])
+    n_rows = np.array([16, 32, 64, 128, 256, 512, 1024, 2048, 4096])
+    n_cols = np.array([16, 32, 64, 128, 256, 512, 1024, 2048, 4096])
     benchmark.generate_matrix_configs_cartesian(sparsities, stack_sizes, n_rows, n_cols)
     
     print("Checking correctness...")
